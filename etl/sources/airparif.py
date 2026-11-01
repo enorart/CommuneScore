@@ -32,16 +32,20 @@ Known limitations:
 """
 
 import logging
+import time
 from pathlib import Path
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import rasterio
+import requests
 from rasterio.features import rasterize
+from rasterio.io import MemoryFile
+from rasterio.merge import merge
 
 from etl.common import logs
-from etl.common.cache import cached_download
+from etl.common.cache import RAW_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +66,21 @@ NATIVE_RESOLUTION_M = 6.25
 # margin. Hardcoded rather than derived from ref so that the URL, and so the
 # cache filename and the manual download path, stay identical run to run.
 IDF_BBOX = (534_000, 2_346_000, 691_000, 2_472_000)
+
+# GeoServer caps what one GetCoverage may read at 488 MB, counted at the
+# native 6.25 m before scaleFactor applies: the whole box is ~3.9 GB. So the
+# box is requested as a grid of squares of this side and mosaicked back. 40 km
+# reads ~300 MB. GeoServer snaps each tile to its own grid, a pixel of 99.9 to
+# 100.1 m, so the mosaic is resampled back onto one exact RESOLUTION_M grid.
+TILE_M = 40_000
+
+# The ImageMosaic behind the WCS fails some requests with '"startTime" is
+# null', depending on nothing more than the exact box asked for: the same tile
+# grown by 100 m usually goes through. So a failing tile is retried grown by
+# this much each time, and the overlap is cut off again when mosaicking. As of
+# 2026-11, no tile of any pollutant needed more than 500 m.
+TILE_GROWTH_M = 100
+TILE_MAX_GROWTH_M = 1_000
 
 # coverage name on the WCS -> the column it contributes. The first three are
 # annual mean concentrations in ug/m3; o3 is a count of exceedance days, and
@@ -85,9 +104,9 @@ WHO_GUIDELINES = {"no2": 10, "pm25": 5}
 NODATA = -9999.0
 
 
-def _coverage_url(pollutant: str) -> str:
-    """The WCS GetCoverage request for one pollutant in YEAR."""
-    xmin, ymin, xmax, ymax = IDF_BBOX
+def _coverage_url(pollutant: str, bbox: tuple[int, int, int, int]) -> str:
+    """The WCS GetCoverage request for one pollutant in YEAR over bbox."""
+    xmin, ymin, xmax, ymax = bbox
     return (
         f"{WCS_URL}?service=WCS&version=2.0.1&request=GetCoverage"
         f"&coverageId=Moyenne_annuelle__{pollutant}"
@@ -130,6 +149,74 @@ def _zonal_mean(path: Path, ref: gpd.GeoDataFrame) -> pd.Series:
     return pd.Series(means[1:], index=ref.index)
 
 
+def _tiles() -> list[tuple[int, int, int, int]]:
+    """IDF_BBOX cut into TILE_M squares, the last row and column clipped."""
+    xmin, ymin, xmax, ymax = IDF_BBOX
+    return [
+        (x, y, min(x + TILE_M, xmax), min(y + TILE_M, ymax))
+        for x in range(xmin, xmax, TILE_M)
+        for y in range(ymin, ymax, TILE_M)
+    ]
+
+
+def _download_tile(pollutant: str, bbox: tuple[int, int, int, int]) -> bytes:
+    """One tile's GeoTIFF bytes, grown until GeoServer agrees to serve it.
+
+    GeoServer answers its failures with a 200 and an XML exception report, so
+    what came back is checked to be a TIFF rather than trusted.
+    """
+    xmin, ymin, xmax, ymax = bbox
+    for growth in range(0, TILE_MAX_GROWTH_M + 1, TILE_GROWTH_M):
+        grown = (xmin - growth, ymin - growth, xmax + growth, ymax + growth)
+        response = requests.get(_coverage_url(pollutant, grown), timeout=600)
+        response.raise_for_status()
+        if response.content[:2] in (b"II", b"MM"):
+            if growth:
+                logger.debug("tile %s of %s served once grown by %d m", bbox, pollutant, growth)
+            return response.content
+        if "startTime" not in response.text:
+            break
+    raise ValueError(f"Airparif WCS returned no GeoTIFF for {pollutant} {bbox}: {response.text[:500]}")
+
+
+def _download_coverage(pollutant: str, path: Path) -> None:
+    """Fetch every tile of one pollutant and write their mosaic to path.
+
+    Not through cached_download: the cache entry is the mosaic, and no single
+    URL produces it.
+    """
+    started = time.perf_counter()
+    tiles = [MemoryFile(_download_tile(pollutant, bbox)) for bbox in _tiles()]
+
+    datasets = [tile.open() for tile in tiles]
+    try:
+        mosaic, transform = merge(datasets, bounds=IDF_BBOX, res=RESOLUTION_M, nodata=NODATA)
+        profile = datasets[0].profile | {
+            "driver": "GTiff",
+            "height": mosaic.shape[1],
+            "width": mosaic.shape[2],
+            "transform": transform,
+            "nodata": NODATA,
+        }
+    finally:
+        for dataset in datasets:
+            dataset.close()
+        for tile in tiles:
+            tile.close()
+
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(path, "w", **profile) as out:
+        out.write(mosaic)
+
+    logger.info(
+        "downloaded %s (%d tiles, %.1f MB in %.1fs)",
+        path.name,
+        len(datasets),
+        path.stat().st_size / 1_000_000,
+        time.perf_counter() - started,
+    )
+
+
 def fetch() -> dict[str, Path]:
     """Return the local GeoTIFF path of every pollutant, downloading once.
 
@@ -138,14 +225,15 @@ def fetch() -> dict[str, Path]:
     build()'s job. Nothing here is project specific -- it is Airparif's
     surface, in Airparif's CRS, at the resolution it was asked for.
     """
-    paths = {
-        pollutant: cached_download(
-            _coverage_url(pollutant),
-            f"airparif_{pollutant}_{YEAR}_{RESOLUTION_M}m.tif",
-            timeout=600,
-        )
-        for pollutant in POLLUTANT_COLUMNS
-    }
+    paths = {}
+    for pollutant in POLLUTANT_COLUMNS:
+        path = RAW_DIR / f"airparif_{pollutant}_{YEAR}_{RESOLUTION_M}m.tif"
+        if path.exists():
+            logger.info("cache hit  %s", path.name)
+        else:
+            logger.info("cache miss %s, downloading %d tiles from %s", path.name, len(_tiles()), WCS_URL)
+            _download_coverage(pollutant, path)
+        paths[pollutant] = path
 
     logger.info("fetched %d coverages for %d at %d m", len(paths), YEAR, RESOLUTION_M)
     return paths
